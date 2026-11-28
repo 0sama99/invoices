@@ -191,6 +191,8 @@ main{padding:16px 0 60px}
 .st-unpaid{--c:var(--c-y1)} .st-partial{--c:var(--gold-ink)} .st-paid{--c:var(--ok)}
 .cat-new{--c:var(--c-notdue)} .cat-late{--c:var(--c-m1)} .cat-m3{--c:var(--c-m3)} .cat-m6{--c:var(--c-m6)} .cat-y1{--c:var(--c-y1)} .cat-y2{--c:var(--c-y2)} .cat-y5,.cat-y10,.cat-y15{--c:var(--c-y2p)} .cat-nodate,.cat-noamount{--c:var(--c-nodate)} .cat-refund{--c:var(--accent)} .cat-paid{--c:var(--c-paid)}
 .st-refund{--c:var(--accent)} .st-noamount{--c:var(--c-nodate)}
+.st-forgiven,.cat-forgiven{--c:var(--gold-ink)}
+.fg-box span{margin-top:4px}
 .contact{display:flex;gap:6px;flex-wrap:wrap}
 .badge.kind{--c:var(--muted)} .badge.warn{--c:var(--warn)}
 .note-box{border-radius:12px;padding:10px 12px;font-size:14px;display:flex;flex-direction:column;gap:4px}
@@ -347,10 +349,11 @@ const CATS = [
   { k: 'noamount', label: 'بدون مبلغ' },
   { k: 'nodate', label: 'بدون تاريخ' },
   { k: 'refund', label: 'مبلغ للعميل' },
+  { k: 'forgiven', label: 'مسامح عنها' },
   { k: 'paid', label: 'مسددة' },
 ];
 const CAT = Object.fromEntries(CATS.map(c => [c.k, c]));
-const STATUS = { unpaid: 'غير مسدد', partial: 'مسدد جزئياً', paid: 'مسدد بالكامل', noamount: 'المبلغ غير معروف', refund: 'مستحق للعميل' };
+const STATUS = { unpaid: 'غير مسدد', partial: 'مسدد جزئياً', paid: 'مسدد بالكامل', noamount: 'المبلغ غير معروف', refund: 'مستحق للعميل', forgiven: 'مسامح عنها' };
 const STEPS = [[1, 'new'], [3, 'late'], [6, 'm3'], [12, 'm6'], [24, 'y1'], [60, 'y2'], [120, 'y5'], [180, 'y10']];
 function addMonths(d, n) { // Excel EDATE: same day n months later, clamped to month end
   const t = new Date(d.getFullYear(), d.getMonth() + n, 1);
@@ -447,15 +450,21 @@ function insights(inv, known, remaining, paid) {
     alerts: [...new Set(alerts)], infos: [...new Set(infos)] };
 }
 const hasAmount = inv => inv.amount !== null && inv.amount !== undefined && inv.amount !== '';
+// forgiveness (owner only): the rest of the invoice is let go. Amount, paid and payments stay as they are;
+// the forgiven part is no longer owed (out of the remaining, late, customers, collected and collection rate).
+const forgivenOf = inv => inv.forgiven && typeof inv.forgiven === 'object' && num(inv.forgiven.amount) > 0 ? inv.forgiven : null;
 function derive(inv) {
   const known = hasAmount(inv);
   const amount = known ? round2(num(inv.amount)) : null, paid = round2(num(inv.paid));
-  const remaining = known ? round2(amount - paid) : 0;
+  const fg = known ? forgivenOf(inv) : null;
+  const forgivenAmt = fg ? round2(num(fg.amount)) : 0;
+  const remaining = known ? (fg ? 0 : round2(amount - paid)) : 0;
   const b = basisInfo(inv);
   const ins = insights(inv, known, remaining, paid);
   const displayName = ins.nameUnknown ? (/باقي\s*لزبون/.test(inv.name || '') ? 'باقي لزبون' : 'اسم غير معروف') : String(inv.name).trim();
   let days = 0, cat, status;
   if (!known) { cat = 'noamount'; status = 'noamount'; }
+  else if (fg) { cat = 'forgiven'; status = 'forgiven'; }
   else if (remaining <= 0) { cat = 'paid'; status = 'paid'; }
   else if (ins.refund) { cat = 'refund'; status = 'refund'; }
   else {
@@ -473,7 +482,7 @@ function derive(inv) {
   const staleDays = fAt ? Math.floor((Date.now() - fAt.getTime()) / 86400000) : 0;
   const stale = !!STALE_DAYS[follow] && !!fAt && staleDays >= STALE_DAYS[follow] && known && remaining > 0 && !ins.refund && !inv.hold;
   const age = days && b.d ? ageText(b.d) : '';
-  return { ...inv, amount, paid, remaining, days, age, cat, status, basisLabel: b.label, payments: inv.payments || [], ins, displayName, follow, promiseDue, stale, staleDays };
+  return { ...inv, amount, paid, remaining, days, age, cat, status, basisLabel: b.label, payments: inv.payments || [], ins, displayName, follow, promiseDue, stale, staleDays, fg, forgivenAmt };
 }
 
 /* =================== data layer: Firebase =================== */
@@ -508,16 +517,29 @@ async function firebaseApi() {
     addPayment: (id, entry) => fs.runTransaction(db, async t => {
       const s = await t.get(ref(id)); if (!s.exists()) throw err('not-found');
       const d = s.data(); const rem = round2(num(d.amount) - num(d.paid));
+      if (forgivenOf(d)) throw err('app/forgiven');
       if (entry.amount > rem + 0.004) throw err('app/over');
       t.update(ref(id), { paid: round2(num(d.paid) + entry.amount), payments: [...(d.payments || []), entry], ...stamp() });
     }),
     removePayment: (id, pid) => fs.runTransaction(db, async t => {
       const s = await t.get(ref(id)); if (!s.exists()) throw err('not-found');
-      const d = s.data(); const p = (d.payments || []).find(x => x.id === pid); if (!p) return 0;
+      const d = s.data(); if (forgivenOf(d)) throw err('app/forgiven');
+      const p = (d.payments || []).find(x => x.id === pid); if (!p) return 0;
       t.update(ref(id), { payments: d.payments.filter(x => x.id !== pid), paid: round2(num(d.paid) - num(p.amount)), ...stamp() });
       return p.amount;
     }),
     update: (id, fields) => fs.updateDoc(ref(id), { ...fields, ...stamp() }),
+    // forgive what is left on the invoice (owner): the amount is read inside the transaction, so it is exactly what was left
+    forgive: (id, f) => fs.runTransaction(db, async t => {
+      const s = await t.get(ref(id)); if (!s.exists()) throw err('not-found');
+      const d = s.data(); if (forgivenOf(d)) throw err('app/forgiven');
+      const rem = hasAmount(d) ? round2(num(d.amount) - num(d.paid)) : 0;
+      if (!(rem > 0)) throw err('app/nothing');
+      const forgiven = { amount: rem, date: f.date, reason: f.reason, by: stamp().updatedBy, at: Date.now() };
+      t.update(ref(id), { forgiven, ...stamp() });
+      return forgiven;
+    }),
+    unforgive: id => fs.updateDoc(ref(id), { forgiven: null, ...stamp() }),
     async remove(id) {   // the invoice and its parts (if any) go together
       const b = fs.writeBatch(db); b.delete(ref(id)); b.delete(pref(id)); await b.commit();
     },
@@ -605,11 +627,17 @@ function demoApi() {
     watchInvoices(cb) { invSubs.add(cb); setTimeout(emitInv, 0); return () => invSubs.delete(cb); },
     watchLog(cb) { logSubs.add(cb); setTimeout(emitLog, 0); return () => logSubs.delete(cb); },
     async addPayment(id, entry) { await wait(); const x = find(id); if (!x) throw { code: 'not-found' };
+      if (forgivenOf(x)) throw { code: 'app/forgiven' };
       if (entry.amount > round2(num(x.amount) - num(x.paid)) + 0.004) throw { code: 'app/over' };
       x.paid = round2(num(x.paid) + entry.amount); x.payments = [...(x.payments || []), entry]; x.updatedBy = user.email; x.updatedAt = Date.now(); emitInv(); },
-    async removePayment(id, pid) { await wait(); const x = find(id); const p = (x.payments || []).find(q => q.id === pid); if (!p) return 0;
+    async removePayment(id, pid) { await wait(); const x = find(id); if (forgivenOf(x)) throw { code: 'app/forgiven' }; const p = (x.payments || []).find(q => q.id === pid); if (!p) return 0;
       x.payments = x.payments.filter(q => q.id !== pid); x.paid = round2(num(x.paid) - p.amount); x.updatedBy = user.email; x.updatedAt = Date.now(); emitInv(); return p.amount; },
     async update(id, f) { await wait(); Object.assign(find(id), f, { updatedBy: user.email, updatedAt: Date.now() }); emitInv(); },
+    async forgive(id, f) { await wait(); const x = find(id); if (!x) throw { code: 'not-found' }; if (forgivenOf(x)) throw { code: 'app/forgiven' };
+      const rem = hasAmount(x) ? round2(num(x.amount) - num(x.paid)) : 0; if (!(rem > 0)) throw { code: 'app/nothing' };
+      const forgiven = { amount: rem, date: f.date, reason: f.reason, by: user.email, at: Date.now() };
+      Object.assign(x, { forgiven, updatedBy: user.email, updatedAt: Date.now() }); emitInv(); return forgiven; },
+    async unforgive(id) { await wait(); Object.assign(find(id), { forgiven: null, updatedBy: user.email, updatedAt: Date.now() }); emitInv(); },
     async remove(id) { await wait(); invoices = invoices.filter(x => x.id !== id); delete parts[id]; emitInv(); },
     async createMany(docs) { await wait(); invoices.push(...docs.map(d => ({ ...d, updatedBy: user.email, updatedAt: Date.now() }))); emitInv(); },
     async getParts(id) { await wait(); return parts[id] ? JSON.parse(JSON.stringify(parts[id])) : null; },
@@ -649,6 +677,8 @@ function errMsg(e) {
   if (/network/.test(c)) return 'تحقق من اتصال الإنترنت';
   if (/permission-denied/.test(c)) return 'ما عندك صلاحية لهذا الإجراء';
   if (c === 'app/over') return 'المبلغ أكبر من المتبقي على الفاتورة';
+  if (c === 'app/forgiven') return 'الفاتورة مسامح عنها — تراجع عن المسامحة أول';
+  if (c === 'app/nothing') return 'ما فيه متبقي على الفاتورة';
   if (c === 'not-found') return 'الفاتورة غير موجودة (ممكن انحذفت)';
   return 'صار خطأ: ' + (e?.message || c || 'غير معروف');
 }
@@ -727,7 +757,7 @@ function renderShell() {
         <input class="q" id="q" type="search" placeholder="بحث: اسم العميل، رقم الفاتورة، رقم العميل، المسؤول" aria-label="بحث">
         <select id="fStatus" aria-label="حالة السداد">
           <option value="open">غير مسدد بالكامل</option><option value="unpaid">غير مسدد</option>
-          <option value="partial">مسدد جزئياً</option><option value="review">يحتاج مراجعة</option><option value="noamount">بدون مبلغ</option><option value="refund">مبالغ للعملاء</option><option value="old">من الملف القديم</option><option value="hold">موقوف التواصل</option><option value="debt">عليها مبالغ لنا</option><option value="paid">مسدد بالكامل</option><option value="all">الكل</option>
+          <option value="partial">مسدد جزئياً</option><option value="review">يحتاج مراجعة</option><option value="noamount">بدون مبلغ</option><option value="refund">مبالغ للعملاء</option><option value="old">من الملف القديم</option><option value="hold">موقوف التواصل</option><option value="debt">عليها مبالغ لنا</option><option value="paid">مسدد بالكامل</option><option value="forgiven">مسامح عنها</option><option value="all">الكل</option>
         </select>
         <select id="fOwner" aria-label="المسؤول"></select>
         <select id="fFollow" aria-label="حالة المتابعة"><option value="">كل حالات المتابعة</option>${FOLLOW.map(f => `<option value="${f.k}">${f.label}</option>`).join('')}<option value="due">وعود سداد حلّ موعدها</option><option value="stale">تحتاج متابعة (ما تحدّثت)</option></select>
@@ -801,7 +831,7 @@ function renderShell() {
 /* =================== main render =================== */
 function matches(x, skipCat = false) {
   const f = S.f;
-  if (f.status === 'open' && x.status === 'paid') return false;
+  if (f.status === 'open' && (x.status === 'paid' || x.status === 'forgiven')) return false;
   if (f.status === 'review' && !x.ins.review) return false;
   if (f.status === 'old' && !x.oldFile) return false;
   if (f.status === 'hold' && !x.hold) return false;
@@ -813,7 +843,7 @@ function matches(x, skipCat = false) {
   if (!skipCat && f.cat && x.cat !== f.cat) return false;
   if (f.q) {
     const q = normAr(f.q);
-    if (!normAr([x.name, x.displayName, x.invoiceNo, x.customerNo, x.owner, x.notes, x.ins.ask?.name, ...x.ins.phones, ...x.ins.kinds.map(k => k.label), FOL[x.follow].label, x.oldFile ? 'الملف القديم' : '', x.hold || ''].join(' ')).includes(q)) return false;
+    if (!normAr([x.name, x.displayName, x.invoiceNo, x.customerNo, x.owner, x.notes, x.ins.ask?.name, ...x.ins.phones, ...x.ins.kinds.map(k => k.label), FOL[x.follow].label, x.oldFile ? 'الملف القديم' : '', x.hold || '', x.fg ? 'مسامح عنها ' + (x.fg.reason || '') : ''].join(' ')).includes(q)) return false;
   }
   return true;
 }
@@ -883,7 +913,7 @@ function card(x) {
     <div class="inv-nums">
       <div><small>مبلغ الفاتورة</small><span>${M(x.amount)}</span></div>
       <div><small>المسدد</small><span>${M(x.paid)}</span></div>
-      <div><small>المتبقي</small><span class="rem">${M(x.amount === null ? null : Math.max(0, x.remaining))}</span></div>
+      ${x.fg ? `<div><small>مسامح عنه</small><span class="rem">${M(x.forgivenAmt)}</span></div>` : `<div><small>المتبقي</small><span class="rem">${M(x.amount === null ? null : Math.max(0, x.remaining))}</span></div>`}
       <div><small>التأخير</small><span>${x.age || '—'}</span></div>
     </div>
   </button>`;
@@ -892,7 +922,7 @@ function card(x) {
 function renderKpis() {
   const open = S.invoices.filter(x => x.remaining > 0 && x.cat !== 'refund');
   const refunds = S.invoices.filter(x => x.cat === 'refund'), refundSum = refunds.reduce((s, x) => s + x.remaining, 0);
-  const review = S.invoices.filter(x => x.ins.review && x.status !== 'paid').length;
+  const review = S.invoices.filter(x => x.ins.review && x.status !== 'paid' && x.status !== 'forgiven').length;
   const late = open.filter(x => x.cat !== 'new' && x.cat !== 'nodate');
   const old = open.filter(x => ['y1', 'y2', 'y5', 'y10', 'y15'].includes(x.cat));
   const noAmt = S.invoices.filter(x => x.cat === 'noamount').length;
@@ -924,7 +954,7 @@ function renderUnread() {
 
 function renderLog() {
   const seen = S.prevSeen ?? getSeen();
-  const icons = { payment: '💵', undo: '↩︎', note: '📝', edit: '✏️', delete: '🗑', import: '⬆︎', create: '＋', follow: '☎︎', export: '⬇︎' };
+  const icons = { payment: '💵', undo: '↩︎', note: '📝', edit: '✏️', delete: '🗑', import: '⬆︎', create: '＋', follow: '☎︎', export: '⬇︎', forgive: '🤝', unforgive: '↩︎' };
   if (!S.log.length) { $('#logView').innerHTML = `<div class="empty">ما فيه تحديثات للحين. أي دفعة أو تعديل يتسجّل هنا بالاسم والوقت.</div>`; return; }
   let html = '', lastDay = '';
   S.log.forEach(l => {
@@ -967,7 +997,7 @@ function openDetail(id) {
         <div class="field"><label for="p-note">ملاحظة (اختياري)</label><input id="p-note" type="text" placeholder="تحويل، نقدي، شيك..."></div>
         <button class="btn primary full" id="p-btn" type="submit">تسجيل الدفعة</button>
       </form>` : ''}
-      ${canPay() ? `<div class="sec"><h3>حالة المتابعة</h3>
+      ${canPay() ? `<div class="sec" id="fu-sec"><h3>حالة المتابعة</h3>
         <div class="fuform">
           <div class="field"><label for="fu-status">الحالة</label><select id="fu-status">${followOpts(x.follow, unknownCust(x))}</select></div>
           <div class="field" id="fu-dwrap" ${x.follow === 'promise' ? '' : 'hidden'}><label for="fu-date">موعد السداد</label><input id="fu-date" type="date" value="${esc(x.promiseDate || '')}"></div>
@@ -975,6 +1005,13 @@ function openDetail(id) {
         </div>
         <p class="muted" id="fu-info" style="margin:6px 0 0"></p></div>` : ''}
       <div class="sec"><h3>الدفعات المسجلة</h3><div id="d-pays"></div></div>
+      ${admin ? `<details class="admin" id="fg-wrap" hidden><summary>مسامحة المتبقي (المالك فقط)</summary>
+        <p class="muted" style="margin:0 0 10px">يسامح المتبقي بس. مبلغ الفاتورة والمسدد والدفعات ما تتغير، والحالة تصير «مسامح عنها» (مو «مسددة»). تقدر تتراجع بعدين.</p>
+        <div class="grid2">
+          <div class="field"><label for="fg-date">تاريخ المسامحة *</label><input id="fg-date" type="date" value="${todayISO()}"></div>
+          <div class="field full"><label for="fg-reason">السبب *</label><input id="fg-reason" type="text" maxlength="300" autocomplete="off"></div>
+        </div>
+        <div style="padding-bottom:12px"><button class="btn danger sm" id="fg-go" type="button">مسامحة المتبقي</button></div></details>` : ''}
       <div class="sec"><h3>ملاحظات</h3>
         <textarea id="d-notes" placeholder="ملاحظات زائدة عن الفاتورة، نتيجة التواصل مع العميل...">${esc(x.notes || '')}</textarea>
         <div style="margin-top:8px"><button class="btn sm" id="d-saveNotes">حفظ الملاحظات</button></div></div>
@@ -1007,11 +1044,25 @@ function openDetail(id) {
       delete f.invoiceNo;
       f.hold = $('#f-hold').value.trim(); f.oldFile = $('#f-old').checked;
       if (f.amount < c.paid) { toast('مبلغ الفاتورة أقل من المسدد', true); return; }
+      if (c.fg && f.amount !== c.amount) { toast('الفاتورة مسامح عنها — تراجع عن المسامحة قبل تغيير المبلغ', true); return; }
       await S.api.update(c.id, f); logIt('edit', c, `تعديل بيانات فاتورة ${c.invoiceNo} (${f.name})`); toast('تم حفظ التعديل');
     });
     $('#e-del').onclick = e => {
       const c = cur(); if (!confirm(`حذف الفاتورة ${c.invoiceNo} (${c.name}) نهائياً؟`)) return;
-      busy(e.currentTarget, async () => { await S.api.remove(c.id); logIt('delete', c, `حذف فاتورة ${c.invoiceNo} (${c.name}) — المتبقي كان ${money(c.remaining)}`); dlg.close(); toast('تم الحذف'); });
+      busy(e.currentTarget, async () => { await S.api.remove(c.id); logIt('delete', c, `حذف فاتورة ${c.invoiceNo} (${c.name}) — المتبقي كان ${money(c.remaining)}${c.fg ? ` (مسامح عنها ${money(c.forgivenAmt)})` : ''}`); dlg.close(); toast('تم الحذف'); });
+    };
+    $('#fg-go').onclick = e => {
+      const c = cur(); if (!c) return;
+      if (c.status !== 'unpaid' && c.status !== 'partial') { toast('ما فيه متبقي للمسامحة على هذي الفاتورة', true); return; }
+      const date = $('#fg-date').value, reason = $('#fg-reason').value.trim();
+      if (!date) { toast('اختر تاريخ المسامحة', true); $('#fg-date').focus(); return; }
+      if (!reason) { toast('اكتب سبب المسامحة', true); $('#fg-reason').focus(); return; }
+      if (!confirm(`مسامحة المتبقي ${money(c.remaining)} ${CUR} على فاتورة ${c.invoiceNo} (${c.name})؟\nالتاريخ: ${dmy(date)}\nالسبب: ${reason}\n\nمبلغ الفاتورة والمسدد ما يتغيرون، وتقدر تتراجع بعدين.`)) return;
+      busy(e.currentTarget, async () => {
+        const fg = await S.api.forgive(c.id, { date, reason });
+        logIt('forgive', c, `مسامحة فاتورة ${c.invoiceNo} (${c.name}) — المبلغ المسامح عنه ${money(fg.amount)} ${CUR} بتاريخ ${dmy(date)} · السبب: ${reason}`);
+        $('#fg-reason').value = ''; $('#fg-wrap').open = false; toast('تمت المسامحة');
+      });
     };
   }
 }
@@ -1055,6 +1106,7 @@ function askMsg(list, who) {
   return ['السلام عليكم', 'بخصوص فواتير العميل:', ...custLine, ...list.map(listLine), '', totalLine(list), '', `الفواتير مسجلة عندك، ${q}ها؟`].join('\n');
 }
 function contactSection(x, list = [x], who = { name: x.ins.nameUnknown ? '' : String(x.name ?? '').trim(), phone: x.ins.phones[0] || '' }) {
+  if (x.fg) return `<div class="sec"><h3>التواصل</h3><p class="muted" style="margin:0">الفاتورة مسامح عنها — ما فيه مطالبة ولا متابعة عليها.</p></div>`;
   const I = x.ins, rows = [];
   const cMsg = customerMsg(list, who.name), aMsg = askMsg(list, who);
   const cno = String(x.customerNo ?? '').trim();
@@ -1121,8 +1173,9 @@ function renderDetailLive() {
   const pct = x.amount > 0 ? Math.min(100, Math.max(0, x.paid / x.amount * 100)) : 0;
   const upd = toDateLike(x.updatedAt);
   $('#d-live').innerHTML = `
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><span class="badge st-${x.status}">${STATUS[x.status]}</span><span class="badge cat-${x.cat}">${CAT[x.cat].label}</span>${x.ins.kinds.map(k => `<span class="badge kind">${k.label}</span>`).join('')}</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"><span class="badge st-${x.status}">${STATUS[x.status]}</span>${x.fg ? '' : `<span class="badge cat-${x.cat}">${CAT[x.cat].label}</span>`}${x.ins.kinds.map(k => `<span class="badge kind">${k.label}</span>`).join('')}</div>
     ${x.hold ? `<div class="note-box hold" style="margin-bottom:10px">⛔ ${esc(x.hold)}</div>` : ''}
+    ${x.fg ? `<div class="note-box info fg-box" style="margin-bottom:10px"><div>🤝 مسامح عنها: ${M(x.forgivenAmt)} ${CUR} بتاريخ ${fmtDate(x.fg.date)} — ${shortUser(x.fg.by)}</div><div>السبب: ${esc(x.fg.reason || '—')}</div><div>مبلغ الفاتورة والمسدد ما تغيروا، والمسامح عنه ما ينحسب ضمن المتبقي ولا المحصّل.</div>${isAdmin() ? `<span><button class="btn sm" id="fg-undo" type="button">↩︎ تراجع عن المسامحة</button></span>` : ''}</div>` : ''}
     ${x.oldFile ? `<div class="note-box info" style="margin-bottom:10px"><div>هذي الفاتورة من الملف القديم</div></div>` : ''}
     ${x.ins.alerts.length ? `<div class="note-box alert" style="margin-bottom:10px">${x.ins.alerts.map(a => `<div>${esc(a)}</div>`).join('')}</div>` : ''}
     ${x.ins.infos.length ? `<div class="note-box info" style="margin-bottom:10px">${x.ins.infos.map(a => `<div>${esc(a)}</div>`).join('')}</div>` : ''}
@@ -1143,6 +1196,17 @@ function renderDetailLive() {
     <div id="d-parts">${partsSection(x)}</div>
     <div style="margin-top:14px">${contactSection(x)}</div>`;
   $('#goCust')?.addEventListener('click', () => { const g = multiOpen(cur()); if (g) openCustomer(g.key); });
+  $('#fg-undo')?.addEventListener('click', e => {
+    const c = cur(); if (!c?.fg) return;
+    if (!confirm(`التراجع عن مسامحة فاتورة ${c.invoiceNo} (${c.name})؟\nيرجع المتبقي ${money(c.forgivenAmt)} ${CUR} للتحصيل.`)) return;
+    busy(e.currentTarget, async () => {
+      await S.api.unforgive(c.id);
+      logIt('unforgive', c, `تراجع عن مسامحة فاتورة ${c.invoiceNo} (${c.name}) — رجع المتبقي ${money(c.forgivenAmt)} ${CUR}`);
+      toast('تم التراجع عن المسامحة');
+    });
+  });
+  const fw = $('#fg-wrap'); if (fw) fw.hidden = !(x.status === 'unpaid' || x.status === 'partial');
+  const fu = $('#fu-sec'); if (fu) fu.hidden = !!x.fg;
   renderFollowInfo(x);
   const pays = x.payments.slice().sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.at || 0) - (a.at || 0));
   const fromSite = pays.reduce((s, p) => s + num(p.amount), 0);
@@ -1150,7 +1214,7 @@ function renderDetailLive() {
   $('#d-pays').innerHTML = (pays.length ? `<div class="pays">${pays.map(p => `
       <div class="pay"><div class="l"><div class="a">${M(p.amount)} ${CUR}</div>
         <div class="m">${fmtDate(p.date)} · ${shortUser(p.by)}${p.note ? ' · ' + esc(p.note) : ''}</div></div>
-        ${isAdmin() ? `<button class="btn sm ghost" data-undo="${esc(p.id)}">إلغاء</button>` : ''}</div>`).join('')}</div>` : '')
+        ${isAdmin() && !x.fg ? `<button class="btn sm ghost" data-undo="${esc(p.id)}">إلغاء</button>` : ''}</div>`).join('')}</div>` : '')
     + (before > 0.004 ? `<p class="muted" style="margin:8px 0 0">مسدد قبل الاستيراد (من ملف Excel): ${M(before)} ${CUR}</p>` : '')
     + (!pays.length && !(before > 0.004) ? `<p class="muted" style="margin:0">ما فيه دفعات.</p>` : '');
   $$('#d-pays [data-undo]').forEach(b => b.onclick = () => {
@@ -1297,6 +1361,12 @@ function custKey(x) {
   if (!x.ins.nameUnknown) return 'n:' + normAr(x.name);
   return 'i:' + x.id;
 }
+// the customer's names on these invoices, most used first (the first one is the customer's name)
+function namesOf(list) {
+  const names = list.filter(x => !x.ins.nameUnknown).map(x => String(x.name).trim());
+  const freq = n => names.filter(m => normAr(m) === normAr(n)).length;
+  return [...new Map(names.map(n => [normAr(n), n])).values()].sort((a, b) => freq(b) - freq(a) || b.length - a.length);
+}
 function customerGroups() {
   // a name written without a phone joins the customer who has that same name with a phone (if only one does)
   const byName = new Map();
@@ -1305,11 +1375,13 @@ function customerGroups() {
   const m = new Map();
   S.invoices.forEach(x => { const k = keyOf(x); if (!m.has(k)) m.set(k, []); m.get(k).push(x); });
   return [...m].map(([key, list]) => {
-    const names = list.filter(x => !x.ins.nameUnknown).map(x => String(x.name).trim());
-    const freq = n => names.filter(m => normAr(m) === normAr(n)).length;
-    const distinct = [...new Map(names.map(n => [normAr(n), n])).values()].sort((a, b) => freq(b) - freq(a) || b.length - a.length);
+    const distinct = namesOf(list);
     const name = distinct[0] || '', otherNames = distinct.slice(1);
     const open = list.filter(isOpenDebt);
+    // "do not contact" is on the invoice: contact stays stopped only if no open invoice is free of it
+    // (and, as before, if the customer has no open invoice but one of his invoices carries it)
+    const heldOpen = open.filter(x => x.hold), anyHeld = list.find(x => x.hold);
+    const blocked = !!anyHeld && !open.some(x => !x.hold);
     const oldest = open.reduce((o, x) => (!o || x.days > o.days ? x : o), null);
     const latestFollow = list.filter(x => x.followAt).sort((a, b) => b.followAt - a.followAt)[0];
     return {
@@ -1319,7 +1391,9 @@ function customerGroups() {
       amount: round2(list.reduce((s, x) => s + (x.amount || 0), 0)),
       paid: round2(list.reduce((s, x) => s + x.paid, 0)),
       oldest, owners: [...new Set(list.map(x => x.owner).filter(Boolean))],
-      promiseDue: list.some(x => x.promiseDue), stale: list.some(x => x.stale), hold: list.find(x => x.hold)?.hold || '',
+      promiseDue: list.some(x => x.promiseDue), stale: list.some(x => x.stale),
+      hold: blocked ? (heldOpen[0] || anyHeld).hold : '', heldOpen: blocked ? [] : heldOpen,
+      heldAll: blocked ? (heldOpen.length ? heldOpen : [anyHeld]) : [],
       follow: latestFollow ? latestFollow.follow : 'none', review: open.some(x => x.ins.review),
       first: list.map(x => (x.invoiceDate || '9999') + '|' + x.invoiceNo).sort()[0],
       latest: list.map(x => x.invoiceDate || '').sort().pop() || '',
@@ -1343,7 +1417,7 @@ function renderCustomers() {
   $('#clist').innerHTML = gs.slice(0, 300).map(g => `<button class="inv" data-key="${esc(g.key)}">
     <div><div class="inv-top"><div style="min-width:0"><div class="name">${esc(g.name)}</div>
       <div class="meta">${g.otherNames.length ? `<span>أو: ${esc(g.otherNames.join('، '))}</span>` : ''}<span>${g.phones[0] ? `جوال <span class="num">${g.phones[0]}</span>` : 'الرقم غير موجود'}</span>${g.owners.length ? `<span>المسؤول: ${esc(g.owners.join('، '))}</span>` : ''}</div></div>
-      <div class="badges">${g.oldest ? `<span class="badge cat-${g.oldest.cat}">${CAT[g.oldest.cat].label}</span>` : ''}${g.hold ? `<span class="badge hold">⛔ لا تتواصل</span>` : ''}${g.promiseDue ? `<span class="badge fol-promise fol">حلّ موعد الوعد</span>` : g.follow !== 'none' ? `<span class="badge fol fol-${g.follow}">${FOL[g.follow].label}</span>` : ''}${g.stale ? `<span class="badge warn">⏰ تحتاج متابعة</span>` : ''}${g.review ? `<span class="badge warn">⚠︎ مراجعة</span>` : ''}</div></div></div>
+      <div class="badges">${g.oldest ? `<span class="badge cat-${g.oldest.cat}">${CAT[g.oldest.cat].label}</span>` : ''}${g.hold ? `<span class="badge hold">⛔ لا تتواصل</span>` : g.heldOpen.length ? `<span class="badge hold" title="المنع على هذي الفاتورة بس">⛔ لا تتواصل: ${heldNos(g.heldOpen)} بس</span>` : ''}${g.promiseDue ? `<span class="badge fol-promise fol">حلّ موعد الوعد</span>` : g.follow !== 'none' ? `<span class="badge fol fol-${g.follow}">${FOL[g.follow].label}</span>` : ''}${g.stale ? `<span class="badge warn">⏰ تحتاج متابعة</span>` : ''}${g.review ? `<span class="badge warn">⚠︎ مراجعة</span>` : ''}</div></div></div>
     <div class="inv-nums">
       <div><small>فواتير مفتوحة</small><span class="num">${g.open.length}</span></div>
       <div><small>المسدد</small><span>${M(g.paid)}</span></div>
@@ -1399,21 +1473,32 @@ function openCustomer(key) {
   }));
 }
 const payable = g => g.open.filter(x => !x.hold).sort((a, b) => (a.invoiceDate || '').localeCompare(b.invoiceDate || ''));
+const heldNos = list => (list.length === 1 ? 'فاتورة ' : 'الفواتير ') + list.map(x => `<span class="num">${esc(x.invoiceNo)}</span>`).join('، ');
 function renderCustomerLive() {
   const g = curCust(); if (!g || !$('#c-live')) { if (dlg.open && S.openCust) dlg.close(); return; }
-  const first = g.open[0] || g.list[0];
+  // contact details (who to ask, the person responsible) come from the invoices that are not stopped
+  const first = g.open.find(x => !x.hold) || g.open[0] || g.list[0];   // same as before when nothing is stopped
+  // contact not stopped but some invoices are: phones (number box, name or notes) and the name come only from the
+  // invoices that are not stopped. Nothing stopped, or everything stopped: same as before.
+  const part = !g.hold && g.list.some(x => x.hold);
+  const free = part ? g.list.filter(x => !x.hold) : g.list;
+  const cPhones = part ? [...new Set(free.flatMap(x => x.ins.phones))] : g.phones;
+  const cName = g.unnamed ? '' : part ? (namesOf(free)[0] || '') : g.name;
+  const fgSum = round2(g.list.reduce((s, x) => s + x.forgivenAmt, 0));
   $('#c-live').innerHTML = `
-    ${g.hold ? `<div class="note-box hold" style="margin-bottom:10px">⛔ ${esc(g.hold)}</div>` : ''}
+    ${g.hold ? `<div class="note-box hold" style="margin-bottom:10px"><div>⛔ ${esc(g.hold)}</div><div style="font-weight:500">موقوف التواصل على ${heldNos(g.heldAll)}${g.open.length ? ` — ${g.open.length === 1 ? 'وهي فاتورته المفتوحة الوحيدة' : 'وهي كل فواتيره المفتوحة'}` : ''}، فالتواصل موقوف.</div></div>` : ''}
+    ${g.heldOpen.length ? `<div class="note-box hold" style="margin-bottom:10px">${g.heldOpen.map(x => `<div>⛔ ${heldNos([x])}: ${esc(x.hold)}</div>`).join('')}<div style="font-weight:500">المنع على ${g.heldOpen.length === 1 ? 'هذي الفاتورة' : 'هذي الفواتير'} بس. أزرار التواصل والرسالة تحت تشمل باقي فواتيره المفتوحة (<span class="num">${payable(g).length}</span>) بمتبقي ${M(payable(g).reduce((s, x) => s + x.remaining, 0))} ${CUR}، بدون ${g.heldOpen.length === 1 ? 'الفاتورة الموقوفة ومبلغها' : 'الفواتير الموقوفة ومبالغها'}.</div></div>` : ''}
     <div class="money3">
       <div><small>إجمالي فواتيره</small><b>${M(g.amount)}</b></div>
       <div><small>المسدد</small><b>${M(g.paid)}</b></div>
       <div><small>المتبقي</small><b>${M(g.remaining)}</b></div>
     </div>
-    <div style="margin-top:14px">${contactSection({ ...first, ins: { ...first.ins, phones: g.phones } , hold: g.hold }, payable(g).length ? payable(g) : [first], { name: g.unnamed ? '' : g.name, phone: g.phones[0] || '' })}</div>`;
+    ${fgSum > 0 ? `<p class="muted" style="margin:6px 0 0">مسامح عنه: ${M(fgSum)} ${CUR} (ما ينحسب في المتبقي)</p>` : ''}
+    <div style="margin-top:14px">${contactSection({ ...first, ins: { ...first.ins, phones: cPhones } , hold: g.hold, fg: null }, payable(g).length ? payable(g) : [first], { name: cName, phone: cPhones[0] || '' })}</div>`;
   $('#c-invs').innerHTML = g.list.slice().sort((a, b) => (a.invoiceDate || '').localeCompare(b.invoiceDate || '')).map(x => `
     <button class="pay" data-inv="${esc(x.id)}" style="text-align:start;cursor:pointer;background:var(--surface);width:100%">
       <div class="l"><div class="a">فاتورة <span class="num">${esc(x.invoiceNo)}</span> · ${fmtDate(x.invoiceDate)}</div>
-        <div class="m">${x.amount === null ? 'بدون مبلغ' : `المتبقي ${M(Math.max(0, x.remaining))} من ${M(x.amount)}`}${x.age ? ' · ' + x.age : ''}${x.hold ? ' · ⛔ لا تتواصل' : ''}</div></div>
+        <div class="m">${x.amount === null ? 'بدون مبلغ' : x.fg ? `مسامح عنه ${M(x.forgivenAmt)} من ${M(x.amount)}` : `المتبقي ${M(Math.max(0, x.remaining))} من ${M(x.amount)}`}${x.age ? ' · ' + x.age : ''}${x.hold ? ' · ⛔ لا تتواصل على هذي الفاتورة' : ''}</div></div>
       <span class="badge cat-${x.cat}">${CAT[x.cat].label}</span></button>`).join('');
   const pf = $('#cPayForm'); if (pf) pf.hidden = !payable(g).length;
 }
@@ -1716,14 +1801,15 @@ async function importParts(file) {
 /* =================== Excel export =================== */
 async function exportXlsx() {
   const XLSX = await loadXlsx();
-  const head = ['اسم العميل', 'رقم العميل', 'رقم الفاتورة', 'تاريخ الفاتورة', 'تاريخ الاستحقاق', 'مبلغ الفاتورة', 'المبلغ المسدد', 'المبلغ المتبقي', 'حالة السداد', 'أساس حساب التأخير', 'أيام التأخير', 'فئة التأخير', 'ملاحظات', 'المسؤول', 'النوع', 'جوال العميل', 'اسأل', 'تنبيهات', 'حالة المتابعة', 'موعد الوعد', 'من الملف القديم', 'لا تتواصل'];
+  const head = ['اسم العميل', 'رقم العميل', 'رقم الفاتورة', 'تاريخ الفاتورة', 'تاريخ الاستحقاق', 'مبلغ الفاتورة', 'المبلغ المسدد', 'المبلغ المتبقي', 'حالة السداد', 'أساس حساب التأخير', 'أيام التأخير', 'فئة التأخير', 'ملاحظات', 'المسؤول', 'النوع', 'جوال العميل', 'اسأل', 'تنبيهات', 'حالة المتابعة', 'موعد الوعد', 'من الملف القديم', 'لا تتواصل', 'المبلغ المسامح عنه', 'تاريخ المسامحة', 'سبب المسامحة'];
   const rows = S.invoices.slice().sort(SORTS.name).map(x => [x.name, x.customerNo, x.invoiceNo, x.invoiceDate, x.dueDate || '', x.amount ?? '', x.paid, x.amount === null ? '' : Math.max(0, x.remaining),
-    STATUS[x.status], x.basisLabel, x.days || '', CAT[x.cat].label, x.notes || '', x.owner || '', x.ins.kinds.map(k => k.label).join('، '), x.ins.phones.join(' / '), x.ins.ask ? x.ins.ask.name : '', x.ins.alerts.join(' • '), FOL[x.follow].label, x.promiseDate || '', x.oldFile ? 'نعم' : '', x.hold || '']);
+    STATUS[x.status], x.basisLabel, x.days || '', CAT[x.cat].label, x.notes || '', x.owner || '', x.ins.kinds.map(k => k.label).join('، '), x.ins.phones.join(' / '), x.ins.ask ? x.ins.ask.name : '', x.ins.alerts.join(' • '), FOL[x.follow].label, x.promiseDate || '', x.oldFile ? 'نعم' : '', x.hold || '',
+    x.fg ? x.forgivenAmt : '', x.fg ? x.fg.date || '' : '', x.fg ? x.fg.reason || '' : '']);
   const pays = [];
   S.invoices.forEach(x => x.payments.forEach(p => pays.push([x.invoiceNo, x.name, p.date, num(p.amount), p.note || '', p.by || ''])));
   pays.sort((a, b) => String(b[2]).localeCompare(String(a[2])));
   const wb = XLSX.utils.book_new();
-  const ws1 = XLSX.utils.aoa_to_sheet([head, ...rows]); ws1['!cols'] = head.map((h, i) => ({ wch: [24, 12, 14, 13, 13, 13, 13, 13, 14, 16, 11, 14, 30, 16, 16, 24, 14, 40, 16, 12, 12, 30][i] }));
+  const ws1 = XLSX.utils.aoa_to_sheet([head, ...rows]); ws1['!cols'] = head.map((h, i) => ({ wch: [24, 12, 14, 13, 13, 13, 13, 13, 14, 16, 11, 14, 30, 16, 16, 24, 14, 40, 16, 12, 12, 30, 14, 13, 30][i] }));
   const ws2 = XLSX.utils.aoa_to_sheet([['رقم الفاتورة', 'اسم العميل', 'تاريخ السداد', 'المبلغ', 'ملاحظة', 'سُجّلت بواسطة'], ...pays]); ws2['!cols'] = [14, 24, 13, 12, 26, 26].map(w => ({ wch: w }));
   XLSX.utils.book_append_sheet(wb, ws1, 'الفواتير');
   XLSX.utils.book_append_sheet(wb, ws2, 'الدفعات');
