@@ -1322,10 +1322,32 @@ function attachCustomerSuggest() {
       close(); input.focus();
     });
   }
+  // name search: each typed word must be the start of a word of the same name, in any order
+  // (e.g. first name + family name without the father's name); the old "contains" match still counts
+  const words = s => String(s || '').split(/[\s_\-:()]+/).map(normAr).filter(Boolean);
+  const nameRank = (m, q, qw) => {   // [tier, words score, coverage] or null; lower tier = better
+    const full = normAr(m); if (!full) return null;
+    const ws = words(m), cand = [...ws, ...ws.slice(1).map((w, i) => ws[i] + w)];   // two name words written together also count
+    let score = 0, all = true;
+    qw.forEach((t, i) => {
+      if (cand.includes(t)) score += 2;
+      else if (cand.some(w => w.startsWith(t) || (i > 0 && w.startsWith(qw[i - 1] + t)))) score += 1;
+      else all = false;
+    });
+    const tier = full === q ? 0 : full.startsWith(q) ? 1 : all ? 2 : full.includes(q) ? 3 : -1;
+    return tier < 0 ? null : [tier, all ? score : 0, q.length / full.length];
+  };
   setup(nameEl, $('#sg-name'),
     v => { const q = normAr(v); if (!q) return [];
-      const hit = named.filter(g => [g.name, ...g.otherNames].some(m => normAr(m).includes(q)));
-      return hit.sort((a, b) => (normAr(b.name).startsWith(q) - normAr(a.name).startsWith(q)) || b.open.length - a.open.length).slice(0, 8); },
+      const qw = words(v), seen = new Set(), hit = [];
+      named.forEach(g => {
+        if (seen.has(g.key)) return;
+        const r = [g.name, ...g.otherNames].map(m => nameRank(m, q, qw)).filter(Boolean)
+          .sort((a, b) => a[0] - b[0] || b[1] - a[1] || b[2] - a[2])[0];
+        if (r) { seen.add(g.key); hit.push({ g, r }); }
+      });
+      return hit.sort((a, b) => a.r[0] - b.r[0] || b.r[1] - a.r[1] || b.g.open.length - a.g.open.length || b.r[2] - a.r[2])
+        .slice(0, 8).map(x => x.g); },
     g => `<span class="sn">${esc(g.name)}</span><span class="sm">${g.phones[0] ? `<span class="num">${g.phones[0]}</span> · ` : ''}${meta(g)}</span>`,
     v => { const t = v.trim(); return t && !named.some(g => normAr(g.name) === normAr(t)) ? `<button type="button" class="new">＋ عميل جديد: «${esc(t)}»</button>` : ''; });
   setup(phoneEl, $('#sg-phone'),
